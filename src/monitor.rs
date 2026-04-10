@@ -192,6 +192,19 @@ impl Monitor {
         capture::capture_monitor_sync(self.display_id, self.width, self.height)
     }
 
+    /// Capture an image of the monitor, excluding specific windows by ID.
+    ///
+    /// Window IDs correspond to CGWindowNumber / SCWindow IDs.
+    /// Excluded windows will not appear in the captured screenshot.
+    pub fn capture_image_excluding(&self, excluded_window_ids: &[u32]) -> XCapResult<RgbaImage> {
+        capture::capture_monitor_sync_excluding(
+            self.display_id,
+            self.width,
+            self.height,
+            excluded_window_ids,
+        )
+    }
+
     /// Stop the persistent capture stream for this monitor.
     ///
     /// The stream will be recreated automatically on the next `capture_image()` call.

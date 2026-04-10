@@ -1,6 +1,6 @@
 //! Core capture functionality using ScreenCaptureKit via cidre
 
-use cidre::{cv, ns, sc};
+use cidre::{arc, cv, ns, sc};
 use image::RgbaImage;
 use once_cell::sync::Lazy;
 use std::panic;
@@ -133,6 +133,25 @@ pub fn get_shareable_content() -> XCapResult<cidre::arc::R<sc::ShareableContent>
     // Still empty after ~7s — return what we have (caller handles empty)
     debug!("SCK still empty after retries, returning empty content");
     fetch_shareable_content()
+}
+
+/// Build an ns::Array of sc::Window objects matching the given IDs from
+/// the current shareable content. Used to populate SCContentFilter exclusion lists.
+pub(crate) fn build_exclusion_array(
+    content: &sc::ShareableContent,
+    excluded_ids: &[u32],
+) -> arc::R<ns::Array<sc::Window>> {
+    if excluded_ids.is_empty() {
+        return ns::Array::new();
+    }
+    let all_windows = content.windows();
+    let mut arr = ns::ArrayMut::<sc::Window>::with_capacity(excluded_ids.len());
+    for w in all_windows.iter() {
+        if excluded_ids.contains(&w.id()) {
+            arr.push(w);
+        }
+    }
+    arr.freeze()
 }
 
 // FFI bindings for non-planar pixel buffer functions (not exposed by cidre)
@@ -387,11 +406,24 @@ async fn capture_window_async(window_id: u32, _width: u32, _height: u32) -> XCap
 
 /// Capture a single frame from a monitor using ScreenCaptureKit
 pub fn capture_monitor_sync(monitor_id: u32, width: u32, height: u32) -> XCapResult<RgbaImage> {
-    // If we're in a tokio runtime, run in a separate thread to avoid nested runtime panic
+    capture_monitor_sync_excluding(monitor_id, width, height, &[])
+}
+
+/// Capture a single frame from a monitor, excluding specific windows by ID.
+///
+/// Window IDs correspond to CGWindowNumber / SCWindow IDs.
+/// Excluded windows will not appear in the captured monitor screenshot.
+pub fn capture_monitor_sync_excluding(
+    monitor_id: u32,
+    width: u32,
+    height: u32,
+    excluded_window_ids: &[u32],
+) -> XCapResult<RgbaImage> {
+    let ids = excluded_window_ids.to_vec();
     if tokio::runtime::Handle::try_current().is_ok() {
-        run_in_thread(move || block_on(capture_monitor_async(monitor_id, width, height)))?
+        run_in_thread(move || block_on(capture_monitor_async(monitor_id, width, height, ids)))?
     } else {
-        block_on(capture_monitor_async(monitor_id, width, height))
+        block_on(capture_monitor_async(monitor_id, width, height, ids))
     }
 }
 
@@ -399,9 +431,21 @@ pub fn capture_monitor_sync(monitor_id: u32, width: u32, height: u32) -> XCapRes
 ///
 /// Uses a persistent SCStream when possible (reuses a single stream per monitor).
 /// Falls back to one-shot ScreenshotManager if the persistent stream fails.
-async fn capture_monitor_async(monitor_id: u32, width: u32, height: u32) -> XCapResult<RgbaImage> {
+async fn capture_monitor_async(
+    monitor_id: u32,
+    width: u32,
+    height: u32,
+    excluded_window_ids: Vec<u32>,
+) -> XCapResult<RgbaImage> {
     // Try persistent stream first
-    match crate::stream_manager::capture_monitor_persistent(monitor_id, width, height).await {
+    match crate::stream_manager::capture_monitor_persistent(
+        monitor_id,
+        width,
+        height,
+        &excluded_window_ids,
+    )
+    .await
+    {
         Ok(image) => {
             debug!(
                 "persistent stream: captured {}x{} for display {}",
@@ -420,7 +464,7 @@ async fn capture_monitor_async(monitor_id: u32, width: u32, height: u32) -> XCap
     }
 
     // Fallback: one-shot ScreenshotManager (original path)
-    capture_monitor_oneshot(monitor_id, width, height).await
+    capture_monitor_oneshot(monitor_id, width, height, &excluded_window_ids).await
 }
 
 /// One-shot monitor capture via ScreenshotManager (fallback path).
@@ -428,6 +472,7 @@ async fn capture_monitor_oneshot(
     monitor_id: u32,
     width: u32,
     height: u32,
+    excluded_window_ids: &[u32],
 ) -> XCapResult<RgbaImage> {
     let content = sc::ShareableContent::current().await.map_err(|e| {
         XCapError::capture_failed(format!("Failed to get shareable content: {:?}", e))
@@ -439,8 +484,8 @@ async fn capture_monitor_oneshot(
         .find(|d| d.display_id().0 == monitor_id)
         .ok_or_else(|| XCapError::monitor_not_found(monitor_id))?;
 
-    let empty_windows = ns::Array::new();
-    let filter = sc::ContentFilter::with_display_excluding_windows(&display, &empty_windows);
+    let excluded = build_exclusion_array(&content, excluded_window_ids);
+    let filter = sc::ContentFilter::with_display_excluding_windows(&display, &excluded);
 
     let mut cfg = sc::StreamCfg::new();
     cfg.set_width(width as usize);

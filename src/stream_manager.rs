@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
-use crate::capture::{get_shareable_content, safe_image_buf_to_rgba};
+use crate::capture::{build_exclusion_array, get_shareable_content, safe_image_buf_to_rgba};
 use crate::error::{XCapError, XCapResult};
 
 // ── Frame receiver (ObjC callback) ─────────────────────────────────
@@ -86,10 +86,18 @@ struct MonitorStream {
     frame_notify: Arc<tokio::sync::Notify>,
     width: u32,
     height: u32,
+    excluded_window_ids: Vec<u32>,
 }
 
 impl MonitorStream {
-    fn new(sc_display: &sc::Display, width: u32, height: u32, fps: i32) -> XCapResult<Self> {
+    fn new(
+        sc_display: &sc::Display,
+        width: u32,
+        height: u32,
+        fps: i32,
+        excluded_windows: &ns::Array<sc::Window>,
+        excluded_window_ids: Vec<u32>,
+    ) -> XCapResult<Self> {
         let latest_frame = Arc::new(Mutex::new(None));
         let frame_notify = Arc::new(tokio::sync::Notify::new());
 
@@ -110,8 +118,8 @@ impl MonitorStream {
         cfg.set_scales_to_fit(false);
         cfg.set_minimum_frame_interval(cm::Time::new(1, fps));
 
-        let empty_windows = ns::Array::new();
-        let filter = sc::ContentFilter::with_display_excluding_windows(sc_display, &empty_windows);
+        let filter =
+            sc::ContentFilter::with_display_excluding_windows(sc_display, excluded_windows);
 
         let stream = sc::Stream::new(&filter, &cfg);
 
@@ -145,6 +153,7 @@ impl MonitorStream {
             frame_notify,
             width,
             height,
+            excluded_window_ids,
         })
     }
 
@@ -202,7 +211,12 @@ impl StreamManager {
     /// On first call for a monitor, creates a persistent SCStream and waits
     /// up to 3s for the first frame. Subsequent calls return the latest
     /// buffered frame immediately.
-    pub async fn capture(monitor_id: u32, width: u32, height: u32) -> XCapResult<RgbaImage> {
+    pub async fn capture(
+        monitor_id: u32,
+        width: u32,
+        height: u32,
+        excluded_window_ids: &[u32],
+    ) -> XCapResult<RgbaImage> {
         // Fast path: stream exists and has a frame
         {
             let streams = MANAGER
@@ -210,24 +224,26 @@ impl StreamManager {
                 .lock()
                 .map_err(|_| XCapError::capture_failed("stream manager lock poisoned"))?;
             if let Some(ms) = streams.get(&monitor_id) {
-                // Check dimensions match
-                if ms.width == width && ms.height == height {
+                // Check dimensions and exclusion set match
+                if ms.width == width
+                    && ms.height == height
+                    && ms.excluded_window_ids == excluded_window_ids
+                {
                     if let Some(frame) = ms.latest_frame() {
                         return Ok(frame);
                     }
                     // Stream exists but no frame yet — wait below
                 } else {
-                    // Resolution changed — need to recreate
                     debug!(
-                        "stream resolution mismatch for display {} ({}x{} vs {}x{}), recreating",
-                        monitor_id, ms.width, ms.height, width, height
+                        "stream params mismatch for display {}, recreating",
+                        monitor_id
                     );
                 }
             }
         }
 
         // Slow path: create or recreate stream
-        Self::ensure_stream(monitor_id, width, height)?;
+        Self::ensure_stream(monitor_id, width, height, excluded_window_ids)?;
 
         // Wait for first frame
         let streams = MANAGER
@@ -268,19 +284,27 @@ impl StreamManager {
         }
     }
 
-    fn ensure_stream(monitor_id: u32, width: u32, height: u32) -> XCapResult<()> {
+    fn ensure_stream(
+        monitor_id: u32,
+        width: u32,
+        height: u32,
+        excluded_window_ids: &[u32],
+    ) -> XCapResult<()> {
         let mut streams = MANAGER
             .streams
             .lock()
             .map_err(|_| XCapError::capture_failed("stream manager lock poisoned"))?;
 
-        // Remove old stream if dimensions changed
+        // Remove old stream if dimensions or exclusion set changed
         if let Some(existing) = streams.get(&monitor_id) {
-            if existing.width == width && existing.height == height {
+            if existing.width == width
+                && existing.height == height
+                && existing.excluded_window_ids == excluded_window_ids
+            {
                 return Ok(()); // already have it
             }
             info!(
-                "recreating stream for display {} (resolution change)",
+                "recreating stream for display {} (resolution or exclusion change)",
                 monitor_id
             );
         }
@@ -294,7 +318,15 @@ impl StreamManager {
             .find(|d| d.display_id().0 == monitor_id)
             .ok_or_else(|| XCapError::monitor_not_found(monitor_id))?;
 
-        let ms = MonitorStream::new(sc_display, width, height, 2)?;
+        let excluded = build_exclusion_array(&content, excluded_window_ids);
+        let ms = MonitorStream::new(
+            sc_display,
+            width,
+            height,
+            2,
+            &excluded,
+            excluded_window_ids.to_vec(),
+        )?;
         streams.insert(monitor_id, ms);
 
         Ok(())
@@ -327,12 +359,14 @@ impl StreamManager {
 ///
 /// On first call, creates the stream and waits for the first frame.
 /// Subsequent calls return the latest buffered frame immediately.
+/// Windows with IDs in `excluded_window_ids` are excluded from capture.
 pub async fn capture_monitor_persistent(
     monitor_id: u32,
     width: u32,
     height: u32,
+    excluded_window_ids: &[u32],
 ) -> XCapResult<RgbaImage> {
-    StreamManager::capture(monitor_id, width, height).await
+    StreamManager::capture(monitor_id, width, height, excluded_window_ids).await
 }
 
 /// Stop the persistent stream for a monitor (e.g. for DRM pause).
